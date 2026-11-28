@@ -27,6 +27,10 @@ class SystemConfig:
     # 雑音の標準偏差(実部・虚部それぞれ) = sqrt(P_noise_mW/2)。チャネル推定雑音(パイロット)と、
     # 受信側MMSE重みの計算に入れる雑音(CPU版の noise_dash_dash / N_dash_dash_ly)で共通に使う。
     noise_std: float = 1.778e-6
+    # Pu_dBm is per-element power for beam search and sequential pilots.
+    pilot_method: str = "hadamard"  # or "sequential_average"
+    pilot_power_mode: str = "per_antenna"  # or "total" for Hadamard only
+    pilot_repetitions: int = 10  # sequential_average only
 
     @property
     def lam(self):
@@ -37,6 +41,35 @@ class SystemConfig:
     def lam_cen(self):
         # 中心周波数(142.0GHz)の波長
         return 0.3 / 142.0
+
+def hadamard_pilot_matrix(U, power_mode, device, dtype):
+    """Rows: UE antennas; columns: pilot times. Power is relative to Pu/K.
+
+    Per-antenna: X X^H = U I. Total-power: X X^H = I.
+    Channel and beam weights must stay constant over the U pilot times.
+    """
+    if U < 1 or U & (U - 1):
+        raise ValueError("Hadamard pilots require a power-of-two U")
+    if power_mode not in ("per_antenna", "total"):
+        raise ValueError("Unknown pilot_power_mode")
+    x = torch.ones((1, 1), device=device, dtype=dtype)
+    while x.shape[0] < U:
+        x = torch.cat((torch.cat((x, x), 1), torch.cat((x, -x), 1)), 0)
+    return x if power_mode == "per_antenna" else x / math.sqrt(U)
+
+
+def estimate_hadamard_channel(h, noise, power_mode="per_antenna"):
+    """h: (batch, UE, panel, carrier); noise's second axis is pilot time.
+
+    Noise is receiver noise divided by sqrt(Pu/K), before despreading.
+    """
+    if h.shape != noise.shape:
+        raise ValueError("Pilot noise and channel shapes must match")
+    x = hadamard_pilot_matrix(h.shape[1], power_mode, h.device, h.dtype)
+    received = torch.einsum("ut,buvk->btvk", x, h) + noise
+    energy = h.shape[1] if power_mode == "per_antenna" else 1
+    return torch.einsum("ut,btvk->buvk", x.conj(), received) / energy
+
 
 def calc_Pr_batched(lam, d, chi_batch, scenario, Pt_dBm=10, do=1.0):
     if scenario == 'InH':
@@ -747,18 +780,11 @@ def simulation_core_channelcalculation_gpu(base_batch, d, Ssub_lam, scenario, B,
     # 真のチャネル
     h_uvk_tru = h_uvk * active_mask
 
-    # --- 雑音低減 その1: パイロット10回分の同相加算(平均) ---
-    # sigma_dash_base = 1.778e-6 (実部・虚部それぞれ。sqrt(6.31e-12/2))。単発(平均化前)の雑音の基本値。
-    # (4/2のコミット84f714dで noise_dash が 2.512e-6 → 1.778e-6 に直されている。2.512e-6は
-    #  複素雑音全体の標準偏差で、実部・虚部それぞれに使うと√2倍大きくなってしまう。)
-    # チャネル振幅がPu_mW(UE送信電力)で正規化された"デジタル領域"表現になっているため、
-    # 雑音側も1キャリアあたりのUE送信電力 Pu_mW_per_carrer で正規化する
-    # (/sqrt(Pu_mW_per_carrer))。この正規化がないと、電力の効果が
-    # チャネル側だけに乗って雑音側に乗らず、SNRの物理的な意味が崩れてしまう。
-    # 実効的な標準偏差は 1.778e-6/sqrt(0.5) = 2.51e-6 (実部・虚部それぞれ)。
-    # 独立な雑音をN_AVG回生成して平均するのと、標準偏差を1/sqrt(N_AVG)にして
-    # 1回だけ生成するのは統計的に等価(平均のばらつきは元の分散/N_AVGになる)。
-    # メモリ・計算量を抑えるため後者で実装する。
+    # Pilot estimation: Hadamard transmit/despread, or legacy sequential averaging.
+    # Pu is per-element power for the original single-antenna pilot.
+    # Normalize receiver noise by sqrt(Pu/K) before pilot processing.
+    # Hadamard per_antenna keeps that power on every element (total U*Pu).
+    # Hadamard total splits Pu among U elements; beam search is unchanged.
     sigma_dash_base = config.noise_std
     Pu_mW_per_carrer = Pu_mW / num_carriers
     sigma_dash = sigma_dash_base / (Pu_mW_per_carrer ** 0.5)
@@ -773,18 +799,20 @@ def simulation_core_channelcalculation_gpu(base_batch, d, Ssub_lam, scenario, B,
     L_idx = int(round(100e-9 / dt))
     t_nm_min = t_nm[:, 0, 0].view(B, 1, 1, 1)
 
-    def _estimate_and_denoise(sigma, seed_offset):
-        # 単発雑音を加えてから、位相補正 → 2K-IDFT/DFT遅延領域デノイズを行う。
-        # 同相加算(平均化)の有無は呼び出し側で sigma に反映する(平均化ありなら
-        # sigma/sqrt(N_AVG)を渡すだけで、統計的に等価)。
-        # seed_offset は雑音源(パイロット雑音など)ごとに重ならないよう大きくずらした値。
+    def _estimate_and_denoise(sigma, seed_offset, hadamard=False):
+        # For Hadamard, independent noise samples are indexed by pilot time,
+        # then despread explicitly. For legacy averaging, sigma already includes
+        # 1/sqrt(repetitions). Both paths use the same delay-domain mask.
         if trial_indices is not None:
             real = seeded_randn((B, U, V, K), trial_indices, base_seed + seed_offset, device) * sigma
             imag = seeded_randn((B, U, V, K), trial_indices, base_seed + seed_offset + 1, device) * sigma
             n = torch.complex(real, imag)
         else:
             n = torch.complex(torch.randn((B, U, V, K), device=device), torch.randn((B, U, V, K), device=device)) * sigma
-        h_est_raw = (h_uvk_tru + n) * active_mask
+        if hadamard:
+            h_est_raw = estimate_hadamard_channel(h_uvk_tru, n, config.pilot_power_mode) * active_mask
+        else:
+            h_est_raw = (h_uvk_tru + n) * active_mask
         h_est_corrected = h_est_raw * torch.exp(1j * 2 * torch.pi * f_GHz.view(1, 1, 1, -1) * t_nm_min)
         h_rev = torch.flip(h_est_corrected, dims=[-1])
         h_2k = torch.cat([h_est_corrected, h_rev], dim=-1)
@@ -794,9 +822,15 @@ def simulation_core_channelcalculation_gpu(base_batch, d, Ssub_lam, scenario, B,
         h_denoised = torch.fft.fft(h_tau_2k_masked, dim=-1)[..., :K]
         return h_denoised, h_est_raw
 
-    N_AVG = 10
-    # 同相加算あり (最終手法、従来のh_est)
-    h_w_denoised, _ = _estimate_and_denoise(sigma_dash / (N_AVG ** 0.5), seed_offset=1_000_000)
+    if config.pilot_method == "hadamard":
+        h_w_denoised, _ = _estimate_and_denoise(sigma_dash, seed_offset=1_000_000, hadamard=True)
+    elif config.pilot_method == "sequential_average":
+        if not isinstance(config.pilot_repetitions, int) or config.pilot_repetitions < 1:
+            raise ValueError("pilot_repetitions must be a positive integer")
+        h_w_denoised, _ = _estimate_and_denoise(
+            sigma_dash / math.sqrt(config.pilot_repetitions), seed_offset=1_000_000)
+    else:
+        raise ValueError("Unknown pilot_method")
     # 単発・平均化なし。デノイズ後(Before比較用)と、デノイズも一切していない生のもの両方を保持する
     h_w_denoised_single, h_est_single_raw = _estimate_and_denoise(sigma_dash, seed_offset=2_000_000)
 

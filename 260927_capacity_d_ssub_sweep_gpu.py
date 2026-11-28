@@ -85,6 +85,8 @@ def run_data_acquisition(scenario, d_values, Ssub_list, total_trials, B):
     #              2=推定(単発・遅延デノイズのみ), 3=推定(単発・デノイズなし、生)
     N_TYPES = 4
     TYPE_LABELS = ["true", "est_avg_denoised", "est_single_denoised", "est_single_raw"]
+    if config.pilot_method == "hadamard":
+        TYPE_LABELS[1] = "est_hadamard_denoised"
 
     for scenario in scenarios:
         print(f"=== Starting Scenario: {scenario} ===")
@@ -178,6 +180,12 @@ def run_data_acquisition(scenario, d_values, Ssub_list, total_trials, B):
                         beam_pa=all_beam_pa,
                         beam_pe=all_beam_pe,
                         type_labels=TYPE_LABELS,
+                        pilot_method=config.pilot_method,
+                        pilot_power_mode=config.pilot_power_mode,
+                        pilot_repetitions=config.pilot_repetitions if config.pilot_method == "sequential_average" else 1,
+                        pilot_slots=config.U if config.pilot_method == "hadamard" else config.U * config.pilot_repetitions,
+                        Pu_dBm=config.Pu_dBm,
+                        pilot_total_dBm=config.Pu_dBm + (10 * np.log10(config.U) if config.pilot_method == "hadamard" and config.pilot_power_mode == "per_antenna" else 0),
                         base_seed=base_seed,
                         d=d_values,
                         Ssub=Ssub_list,

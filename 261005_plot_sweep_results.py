@@ -39,7 +39,7 @@ TRUE, EST_AVG, EST_SINGLE, EST_RAW = 0, 1, 2, 3
 # W/ NS (avg + mask) = 同相加算+ゼロマスキング、Mask only = ゼロマスキングのみ(単発)、W/o NS = どちらもなし。
 TYPE_STYLE = {
     TRUE:       ("True",                "k",       "-",  "o"),
-    EST_AVG:    ("W/ NS (avg + mask)",  "tab:blue", "--", "s"),
+    EST_AVG:    ("W/ NS",  "tab:blue", "--", "s"),
     EST_SINGLE: ("Mask only",           "tab:orange", "-.", "^"),
     EST_RAW:    ("W/o NS",              "tab:red", ":",  "v"),
 }
