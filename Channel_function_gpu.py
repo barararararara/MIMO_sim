@@ -27,9 +27,9 @@ class SystemConfig:
     # 雑音の標準偏差(実部・虚部それぞれ) = sqrt(P_noise_mW/2)。チャネル推定雑音(パイロット)と、
     # 受信側MMSE重みの計算に入れる雑音(CPU版の noise_dash_dash / N_dash_dash_ly)で共通に使う。
     noise_std: float = 1.778e-6
-    # Pu_dBm is per-element power for beam search and sequential pilots.
+    # Total UE power in total mode; beam search/sequential pilots use one element.
     pilot_method: str = "hadamard"  # or "sequential_average"
-    pilot_power_mode: str = "per_antenna"  # or "total" for Hadamard only
+    pilot_power_mode: str = "total"  # split Pu among U elements; "per_antenna" reproduces old runs
     pilot_repetitions: int = 10  # sequential_average only
 
     @property
@@ -58,7 +58,7 @@ def hadamard_pilot_matrix(U, power_mode, device, dtype):
     return x if power_mode == "per_antenna" else x / math.sqrt(U)
 
 
-def estimate_hadamard_channel(h, noise, power_mode="per_antenna"):
+def estimate_hadamard_channel(h, noise, power_mode="total"):
     """h: (batch, UE, panel, carrier); noise's second axis is pilot time.
 
     Noise is receiver noise divided by sqrt(Pu/K), before despreading.

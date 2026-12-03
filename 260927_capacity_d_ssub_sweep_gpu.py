@@ -72,6 +72,14 @@ def run_data_acquisition(scenario, d_values, Ssub_list, total_trials, B):
     # デバイスとシステム設定の初期化
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     config = ch_func.SystemConfig(device=device)
+    pilot_total_mW = 10 ** (config.Pu_dBm / 10)
+    pilot_active_antennas = config.U if config.pilot_method == "hadamard" else 1
+    if config.pilot_method == "hadamard" and config.pilot_power_mode == "per_antenna":
+        pilot_total_mW *= config.U
+    pilot_per_antenna_mW = pilot_total_mW / pilot_active_antennas
+    print(f"Pilot: {config.pilot_method}, power_mode={config.pilot_power_mode}, "
+          f"total={pilot_total_mW:g} mW ({10 * np.log10(pilot_total_mW):g} dBm), "
+          f"per active antenna={pilot_per_antenna_mW:g} mW")
 
     # DFTウェイトは d/Ssub/batch に依存しないため、全ループの外で1回だけ計算して使い回す
     DFT_weights = ch_func.DFT_weight_calc_gpu(config.Q, device=device)
@@ -185,6 +193,9 @@ def run_data_acquisition(scenario, d_values, Ssub_list, total_trials, B):
                         pilot_repetitions=config.pilot_repetitions if config.pilot_method == "sequential_average" else 1,
                         pilot_slots=config.U if config.pilot_method == "hadamard" else config.U * config.pilot_repetitions,
                         Pu_dBm=config.Pu_dBm,
+                        pilot_total_mW=pilot_total_mW,
+                        pilot_per_antenna_mW=pilot_per_antenna_mW,
+                        pilot_active_antennas=pilot_active_antennas,
                         pilot_total_dBm=config.Pu_dBm + (10 * np.log10(config.U) if config.pilot_method == "hadamard" and config.pilot_power_mode == "per_antenna" else 0),
                         base_seed=base_seed,
                         d=d_values,
