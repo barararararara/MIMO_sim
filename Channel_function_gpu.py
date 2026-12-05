@@ -589,8 +589,7 @@ def calc_channel_capacity_hybrid_all_data(h_use, h_true, config, water_filling_f
     # ストリームを干渉として抑圧しようとして有効レイヤの利得が下がり、結果がバッチの
     # 組み合わせ(max_ly)に依存してしまう(B=1とB=20で容量が約0.2 bps/Hz違った)。
     # CPU版は各行で有効な Ly 列だけを使うので、それと同じになるようパディング列を
-    # ゼロにして、正規化項は有効レイヤ数 Ly/gamma0、パディング分の対角は1(逆行列が
-    # ブロック対角になり、有効ブロックはCPU版と一致、パディング側の重みは0)にする。
+    # ゼロにする。パディング分の対角は1にして、逆行列をブロック対角に保つ。
     ly_tensor = torch.tensor(ly_list, device=device)  # (B*K,)
     layer_idx = torch.arange(max_ly, device=device).view(1, -1)  # (1, max_ly)
     layer_valid = layer_idx < ly_tensor.view(-1, 1)  # (B*K, max_ly)
@@ -612,9 +611,11 @@ def calc_channel_capacity_hybrid_all_data(h_use, h_true, config, water_filling_f
         h_eff_rx = h_eff + n_eff * (config.noise_std / math.sqrt(config.Pt_mW))
 
     h_eff_rx = h_eff_rx * layer_valid.unsqueeze(1)  # パディング列をゼロに (B*K, U, max_ly)
-    reg = torch.where(layer_valid,
-                      (ly_tensor.to(torch.float64) / gamma0).view(-1, 1),
-                      torch.ones((), dtype=torch.float64, device=device))  # (B*K, max_ly)
+    # 有効レイヤの注水電力比 p'_i を反映し、対角に 1 / (gamma0 * p'_i) を加える。
+    # まずパディングの電力比0を1に置き換え、逆数計算時のゼロ除算を避ける。
+    safe_power_ratio = torch.where(layer_valid, p_allo_gpu, torch.ones_like(p_allo_gpu))
+    reg = torch.where(layer_valid, 1.0 / (gamma0 * safe_power_ratio),
+                      torch.ones_like(safe_power_ratio))  # (B*K, max_ly)
     h_eff_h = h_eff_rx.conj().transpose(-2, -1)
     inv_term = torch.linalg.inv(torch.bmm(h_eff_h, h_eff_rx) + torch.diag_embed(reg).to(h_eff_rx.dtype))
     W_MMSE = torch.bmm(inv_term, h_eff_h).transpose(-2, -1)
