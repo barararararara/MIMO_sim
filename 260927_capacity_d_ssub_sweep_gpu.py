@@ -72,6 +72,7 @@ def run_data_acquisition(scenario, d_values, Ssub_list, total_trials, B):
     # デバイスとシステム設定の初期化
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     config = ch_func.SystemConfig(device=device)
+    print(f"MMSE weight model: {ch_func.MMSE_WEIGHT_MODEL}", flush=True)
     pilot_total_mW = 10 ** (config.Pu_dBm / 10)
     pilot_active_antennas = config.U if config.pilot_method == "hadamard" else 1
     if config.pilot_method == "hadamard" and config.pilot_power_mode == "per_antenna":
@@ -193,6 +194,7 @@ def run_data_acquisition(scenario, d_values, Ssub_list, total_trials, B):
                         pilot_repetitions=config.pilot_repetitions if config.pilot_method == "sequential_average" else 1,
                         pilot_slots=config.U if config.pilot_method == "hadamard" else config.U * config.pilot_repetitions,
                         Pu_dBm=config.Pu_dBm,
+                        mmse_weight_model=ch_func.MMSE_WEIGHT_MODEL,
                         pilot_total_mW=pilot_total_mW,
                         pilot_per_antenna_mW=pilot_per_antenna_mW,
                         pilot_active_antennas=pilot_active_antennas,

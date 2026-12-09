@@ -6,6 +6,8 @@ import time
 import math
 from dataclasses import dataclass, field
 
+MMSE_WEIGHT_MODEL = "unequal_layer_power_v1"
+
 @dataclass
 class SystemConfig:
     # デバイス設定
